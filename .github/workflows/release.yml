@@ -7,6 +7,30 @@ on:
   workflow_dispatch: #
 
 jobs:
+  quality:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
+      - name: Format Check
+        run: |
+          if [ -n "$(gofmt -l .)" ]; then
+            echo "存在未格式化文件，请先运行 gofmt -w ."
+            gofmt -l .
+            exit 1
+          fi
+
+      - name: Vet & Test
+        run: |
+          go vet ./...
+          go test ./...
+
   build-android:
     runs-on: ubuntu-latest
     steps:
@@ -27,7 +51,7 @@ jobs:
 
       - name: Install Fyne CLI
         # 使用你本地成功的 fyne 命令工具
-        run: go install fyne.io/fyne/v2/cmd/fyne@latest
+        run: go install fyne.io/fyne/v2/cmd/fyne@v2.7.2
 
       - name: Build Android (Native Mode)
         env:
@@ -116,7 +140,7 @@ jobs:
           go-version: "1.24"
 
       - name: Install Fyne CLI
-        run: go install fyne.io/fyne/v2/cmd/fyne@latest
+        run: go install fyne.io/fyne/v2/cmd/fyne@v2.7.2
 
       - name: Build macOS (ARM64)
         run: |

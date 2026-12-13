@@ -19,10 +19,11 @@ func main() {
 	// 初始化全局状态
 	state = NewCalcState(win)
 
-	// 在后台加载历史记录，避免界面卡顿
-	go func() {
-		state.allHistoryBuilder.Write(state.loadHistoryFromFile())
-	}()
+	// 启动时同步加载历史（文件上限约 500KB，耗时可忽略）：
+	// 消除"后台写 Builder 与 UI 读取竞争"的数据竞争；此时尚无并发访问，无需加锁
+	if data := state.loadHistoryFromFile(); len(data) > 0 {
+		state.allHistoryBuilder.Write(data)
+	}
 
 	// 创建UI界面
 	ui := CreateUI(state)
