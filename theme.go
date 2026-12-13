@@ -10,27 +10,34 @@ import (
 // --- 自定义主题 ---
 type myTheme struct {
 	fyne.Theme
-	textSize  float32
-	colorFont color.Gray16
+	textSize        float32
+	colorFont       color.Gray16
 	colorBackground color.NRGBA
-	colorNameShadow color.Alpha16	
+	colorNameShadow color.Alpha16
 }
 
-// 实现 Theme 接口的 Color 方法，根据颜色名称返回对应的颜色
+// 实现 Theme 接口的 Color 方法，根据颜色名称与主题变体返回对应的颜色。
+// 深色模式下切换为亮色文字/深色底，保证对比度可读
 func (m myTheme) Color(name fyne.ThemeColorName, variant fyne.ThemeVariant) color.Color {
 	switch name {
-	case theme.ColorNameForegroundOnPrimary:	// 主要颜色上的前景色，通常用于按钮文字等	
+	case theme.ColorNameForegroundOnPrimary: // 主要颜色上的前景色（按钮文字等）
+		if variant == theme.VariantDark {
+			return color.Gray16{Y: 65535} // 深色模式用亮色文字
+		}
 		return m.colorFont
 
-	case theme.ColorNamePrimary: // 主要颜色，通常用于按钮背景等
-		return m.colorBackground // color.NRGBA{R: 220, G: 235, B: 255, A: 255} // 淡蓝色背景
+	case theme.ColorNamePrimary: // 主要颜色（按钮背景等）
+		if variant == theme.VariantDark {
+			return color.NRGBA{R: 45, G: 60, B: 95, A: 255} // 深色模式的按钮底色
+		}
+		return m.colorBackground // 浅色模式：淡蓝色背景
 
 	case theme.ColorNameScrollBar: // 滚动条颜色
 		return m.colorNameShadow // 让滚动条透明
 
-	case theme.ColorNameShadow:		// 滚动框上下边的阴影颜色
+	case theme.ColorNameShadow: // 滚动框上下边的阴影颜色
 		return m.colorNameShadow // color.Alpha16{0}  // color.Transparent // 让滚动框上下边透明
-	
+
 	default:
 		return theme.DefaultTheme().Color(name, variant)
 	}
@@ -76,5 +83,5 @@ var (
 	MediumFont    fyne.ThemeSizeName = "MediumFontSize"    //"MediumFontSize" 24
 	SmallFont     fyne.ThemeSizeName = "SmallFontSize"     //"SmallFontSize" 18
 	RichInputFont fyne.ThemeSizeName = "RichInputFontSize" //func getRichInputFontSize()
-	LabelFont	  fyne.ThemeSizeName = "LabelFontSize"      // "LabelFontSize" 14
+	LabelFont     fyne.ThemeSizeName = "LabelFontSize"     // "LabelFontSize" 14
 )

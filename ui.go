@@ -30,7 +30,7 @@ func CreateUI(state *CalcState) fyne.CanvasObject {
 		historyWin.Resize(fyne.NewSize(360, 640))
 
 		// 将 Builder 内容转为切片，过滤掉可能的空行
-		rawLines := strings.Split(state.allHistoryBuilder.String(), "\n")
+		rawLines := strings.Split(state.snapshotHistory(), "\n")
 		var data []string
 		for _, line := range rawLines {
 			trimmed := strings.TrimSpace(line) // 去除行首尾空白
@@ -50,9 +50,7 @@ func CreateUI(state *CalcState) fyne.CanvasObject {
 			func() fyne.CanvasObject {
 				label := widget.NewLabel("")
 				label.Alignment = fyne.TextAlignTrailing
-				//label.Wrapping = fyne.TextWrapBreak               // 允许在长等式处自动换行
-				//label.TextStyle = fyne.TextStyle{Monospace: true} // 等宽字体更整齐
-				labelFontSize = 18
+				setLabelFontSize(18)
 				label.SizeName = LabelFont
 
 				return container.NewPadded(label)
@@ -127,8 +125,9 @@ func CreateUI(state *CalcState) fyne.CanvasObject {
 	// 将历史记录放在一个固定高度的滚动容器里
 	scrollSession := container.NewVScroll(historyContainer)
 
-	var isListener bool = true
-	// --- 设置监听器 (现在它们控制的是上面那三个实例) ---
+	// notifySuppressed：重写 display 时暂停监听回环。Fyne UI 回调均在主线程执行，无需加锁
+	var notifySuppressed bool
+
 	refreshRichInput := func() {
 		isBold, _ := state.isResultMode.Get()
 		lblResult.TextStyle = fyne.TextStyle{Bold: isBold}
@@ -136,32 +135,29 @@ func CreateUI(state *CalcState) fyne.CanvasObject {
 		text, _ := state.display.Get()
 
 		// 根据当前输入框宽度和文本内容动态调整字体大小
-		actualW = richInput.Size().Width - theme.Padding()*4 // 留出一些内边距空间
-		changeText, isFinal := updateFontSizeBasedOnWidth(text, richInput)
+		setActualW(richInput.Size().Width - theme.Padding()*4) // 留出一些内边距空间
+		changeText, isFinal := updateFontSizeBasedOnWidth(text)
 
-		// 根据是否是结果模式调整字体大小和样式
+		// 结果模式下按内容自适应结果标签字号；输入模式固定 18
 		if isBold {
-			textresult, _ := state.result.Get()
-			fontSizes := []float32{42, 40, 38, 36, 34, 32, 30, 28, 26, 24, 22, 20, 18}
-			for _, size := range fontSizes {
-				if measureWidth(textresult, size) <= actualW {
-					labelFontSize = size
+			textResult, _ := state.result.Get()
+			for _, size := range adaptiveFontSizes {
+				if measureWidth(textResult, size) <= getActualW() {
+					setLabelFontSize(size)
 					break
 				}
 			}
-			richInputFontSize = 18 // 输入模式字体固定为 18，结果模式字体会根据内容自动调整
+			setRichInputFontSize(18)
 		} else {
-			labelFontSize = 18 // 当 isBold=false（输入模式）时设为 18
+			setLabelFontSize(18)
 		}
 		lblResult.SizeName = LabelFont
 
-		stateMutex.Lock()
 		if isFinal {
-			isListener = false
+			notifySuppressed = true
 			state.display.Set(changeText)
-			isListener = true
+			notifySuppressed = false
 		}
-		stateMutex.Unlock()
 
 		// 更新 RichText 内容
 		richInput.Segments = []widget.RichTextSegment{
@@ -212,7 +208,7 @@ func CreateUI(state *CalcState) fyne.CanvasObject {
 		}))
 
 		state.display.AddListener(binding.NewDataListener(func() {
-			if isListener {
+			if !notifySuppressed {
 				refreshRichInput()
 			}
 		}))

@@ -1,5 +1,6 @@
 module github.com/gzjjjfree/MemoryCalculator
 
+// docker 镜像中默认的 Go 版本是 1.24，使用更高版本可能导致某些环境下构建失败，故保持 1.24 提高兼容性
 go 1.24
 
 require (
@@ -7,10 +8,7 @@ require (
 	github.com/Knetic/govaluate v3.0.0+incompatible
 )
 
-require github.com/goki/freetype v0.0.0-20181231101311-fa8a33aabaff // indirect
-
 require (
-	fyne.io/fyne v1.4.3
 	fyne.io/systray v1.12.0 // indirect
 	github.com/BurntSushi/toml v1.5.0 // indirect
 	github.com/davecgh/go-spew v1.1.1 // indirect

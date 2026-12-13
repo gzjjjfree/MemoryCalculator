@@ -18,6 +18,9 @@ import (
 	"github.com/Knetic/govaluate"
 )
 
+// eWordRe 预编译：匹配独立常量 e（\b 防止误伤 exp、函数名等），避免每次计算重复编译
+var eWordRe = regexp.MustCompile(`\be\b`)
+
 // 处理按键输入的核心函数
 func (s *CalcState) OnTap(char string) {
 	// 如果处于拦截模式，将按键传给临时函数，不执行计算逻辑
@@ -46,25 +49,27 @@ func (s *CalcState) OnTap(char string) {
 
 	// 如果是新数字开始，重置加粗状态
 	if s.isNewNumber {
-		// 如果新输入的字符是运算符，且当前结果不是 0，则保留结果作为新输入的开头（例如继续在结果后面输入运算符）
+		// 如果新输入的字符是运算符，且当前结果可复用（数值型），则保留结果作为新输入的开头
 		result, _ := s.result.Get()
 		current = ""
 		if result != "0" && strings.ContainsAny(char, "+-×÷)") {
-			current = result[2:]
+			trimmed := strings.TrimPrefix(result, "= ")
+			if _, err := strconv.ParseFloat(trimmed, 64); err == nil {
+				current = trimmed
+			}
 		}
 		s.isResultMode.Set(false)
 		s.display.Set(current + char)
 		s.isNewNumber = false
 		return
 	} else {
-		// 处理重复点击运算符：如果最后一个字符是运算符，再次点击则替换它
-		operators := "+-×÷"
-		if len(current) > 0 && strings.ContainsAny(char, operators) {
-			lastChar := current[len(current)-1:]
-			if strings.ContainsAny(lastChar, operators) {
-				s.display.Set(current[:len(current)-1] + char)
-				return
-			}
+		// 处理重复点击运算符：末位已是运算符时替换它。
+		// 按 rune 判断，× ÷ 等多字节字符同样生效（旧实现按字节截取会失效）
+		rCur := []rune(current)
+		if len(rCur) > 0 && strings.ContainsAny(char, "+-×÷") &&
+			strings.ContainsAny(string(rCur[len(rCur)-1]), "+-×÷") {
+			s.display.Set(string(rCur[:len(rCur)-1]) + char)
+			return
 		}
 		s.display.Set(current + char)
 	}
@@ -86,23 +91,22 @@ func (s *CalcState) OnClear() {
 	}
 
 	current, _ := s.display.Get()
-	history, _ := s.history.Get()
 	finalRes := s.Calculate(current)
-	// 只有当当前有输入内容时才存入历史，避免存入多余空行
-	if s.isNewNumber == false && current != "0" && current != "" {
-		current = checkLastOperator(current)
+	// 只有当有实际输入且结果有效时才存入历史，避免空行与无效条目
+	if !s.isNewNumber && current != "0" && current != "" && finalRes != "" && finalRes != "Error" {
+		cleaned := checkLastOperator(current)
 
-		newHistory, _ := updateFontSizeBasedOnWidth(current+" = "+finalRes, nil) // 更新字体大小和换行状态
-		s.history.Set(history + "\n" + newHistory)
+		newHistory, _ := updateFontSizeBasedOnWidth(cleaned + " = " + finalRes) // 更新字体大小和换行状态
+		s.appendHistoryLine(newHistory)
 
-		s.recordToHistory(current, finalRes) // 追加到历史记录中
+		s.recordToHistory(cleaned, finalRes) // 追加到历史记录中
 	}
 
 	s.display.Set("")
 	s.result.Set("0")
 
 	s.isNewNumber = true
-	isChangeRow = false
+	setIsChangeRow(false)
 	s.isResultMode.Set(true)
 }
 
@@ -114,7 +118,6 @@ func (s *CalcState) OnEqual() {
 		return
 	}
 
-	history, _ := s.history.Get()
 	current, _ := s.display.Get()
 
 	// 自动补全未闭合的括号 (防止 govaluate 报错)
@@ -125,25 +128,33 @@ func (s *CalcState) OnEqual() {
 	}
 
 	finalRes := s.Calculate(current)
+	if finalRes == "" {
+		finalRes = "Error" // 解析失败与求值失败统一为 Error，界面不再残留过期结果
+	}
+	s.result.Set("= " + finalRes)
 
-	// 只有当当前有输入内容时才存入历史，避免存入多余空行
-	if finalRes != "" && finalRes != "Error" {
-		current = checkLastOperator(current)
+	// 计算有效且有实际内容时才写入历史并进入结果模式
+	if finalRes != "Error" && strings.TrimSpace(current) != "" {
+		cleaned := checkLastOperator(current)
 
-		newHistory, _ := updateFontSizeBasedOnWidth(current+" = "+finalRes, nil) // 更新字体大小和换行状态
-		s.history.Set(history + "\n" + newHistory)
+		newHistory, _ := updateFontSizeBasedOnWidth(cleaned + " = " + finalRes) // 更新字体大小和换行状态
+		s.appendHistoryLine(newHistory)
 
-		s.result.Set("= " + finalRes)
+		s.recordToHistory(cleaned, finalRes) // 追加到历史记录中
 		s.isNewNumber = true
-		isChangeRow = false
+		setIsChangeRow(false)
 		s.isResultMode.Set(true)
-
-		s.recordToHistory(current, finalRes) // 追加到历史记录中
 	}
 }
 
-// 计算函数，使用 govaluate 解析和计算表达式
+// Calculate 读取弧度模式后委托给纯函数，便于独立测试与复用
 func (s *CalcState) Calculate(equation string) string {
+	isRad, _ := s.isRadian.Get()
+	return computeExpression(equation, isRad)
+}
+
+// computeExpression 纯计算：不依赖任何 UI 状态，isRad 由调用方传入
+func computeExpression(equation string, isRad bool) string {
 	if equation == "" || equation == "0" {
 		return "0"
 	}
@@ -152,16 +163,12 @@ func (s *CalcState) Calculate(equation string) string {
 
 	// 安全符号替换与自动补全
 	exprStr := equation
-	// 替换 × ÷
 	exprStr = strings.ReplaceAll(exprStr, "×", "*")
 	exprStr = strings.ReplaceAll(exprStr, "÷", "/")
 	exprStr = strings.ReplaceAll(exprStr, "%", "*0.01")   // 修复百分号
 	exprStr = strings.ReplaceAll(exprStr, "1/x(", "inv(") // 修复倒数函数
-	// 替换 π（仅独立常量，不在函数名中）
 	exprStr = replaceConstant(exprStr, "π", fmt.Sprintf("%f", math.Pi))
-	// 替换 e（仅独立常量，不在函数名、exp等中）
 	exprStr = replaceConstant(exprStr, "e", fmt.Sprintf("%f", math.E))
-	// 替换 ^ 为 pow 函数（如 2^3 -> pow(2,3)）
 	exprStr = replacePower(exprStr)
 
 	// 自动补全未闭合的括号 (防止 govaluate 报错)
@@ -171,27 +178,20 @@ func (s *CalcState) Calculate(equation string) string {
 		exprStr += strings.Repeat(")", leftCount-rightCount)
 	}
 
-	isRad, _ := s.isRadian.Get()
-	// 定义高级函数映射 (增加安全检查)
+	// 高级函数映射：统一做参数个数与类型检查，非法输入返回错误而非静默 0
 	functions := map[string]govaluate.ExpressionFunction{
 		"sin": func(args ...any) (any, error) {
-			if len(args) < 1 {
-				return 0.0, nil
-			}
-			val, ok := args[0].(float64)
+			val, ok := numArg(args)
 			if !ok {
-				return 0.0, nil
+				return nil, errors.New("Domain Error")
 			}
-			if !isRad { // 如果不是弧度模式，进行转换
+			if !isRad { // 角度模式先转弧度
 				val = val * math.Pi / 180
 			}
 			return math.Sin(val), nil
 		},
 		"asin": func(args ...any) (any, error) {
-			if len(args) < 1 {
-				return nil, errors.New("Domain Error")
-			}
-			val, ok := args[0].(float64)
+			val, ok := numArg(args)
 			if !ok || val < -1 || val > 1 {
 				return nil, errors.New("Domain Error")
 			}
@@ -202,22 +202,18 @@ func (s *CalcState) Calculate(equation string) string {
 			return res, nil
 		},
 		"cos": func(args ...any) (any, error) {
-			if len(args) < 1 {
-				return 0.0, nil
-			}
-			val, ok := args[0].(float64)
+			val, ok := numArg(args)
 			if !ok {
-				return 0.0, nil
+				return nil, errors.New("Domain Error")
 			}
-			if !isRad { // 如果不是弧度模式，进行转换
+			if !isRad {
 				val = val * math.Pi / 180
 			}
 			return math.Cos(val), nil
-			//return math.Cos(val * math.Pi / 180), nil
 		},
 		"acos": func(args ...any) (any, error) {
-			val := args[0].(float64)
-			if val < -1 || val > 1 {
+			val, ok := numArg(args)
+			if !ok || val < -1 || val > 1 {
 				return nil, errors.New("Domain Error")
 			}
 			res := math.Acos(val)
@@ -227,20 +223,20 @@ func (s *CalcState) Calculate(equation string) string {
 			return res, nil
 		},
 		"tan": func(args ...any) (any, error) {
-			if len(args) < 1 {
-				return 0.0, nil
-			}
-			val, ok := args[0].(float64)
+			val, ok := numArg(args)
 			if !ok {
-				return 0.0, nil
+				return nil, errors.New("Domain Error")
 			}
-			if !isRad { // 如果不是弧度模式，进行转换
+			if !isRad {
 				val = val * math.Pi / 180
 			}
 			return math.Tan(val), nil
 		},
 		"atan": func(args ...any) (any, error) {
-			val := args[0].(float64)
+			val, ok := numArg(args)
+			if !ok {
+				return nil, errors.New("Domain Error")
+			}
 			res := math.Atan(val)
 			if !isRad {
 				res = res * 180 / math.Pi
@@ -248,32 +244,23 @@ func (s *CalcState) Calculate(equation string) string {
 			return res, nil
 		},
 		"sqrt": func(args ...any) (any, error) {
-			if len(args) < 1 {
-				return 0.0, nil
-			}
-			val, ok := args[0].(float64)
+			val, ok := numArg(args)
 			if !ok {
-				return 0.0, nil
+				return nil, errors.New("Domain Error")
 			}
-			return math.Sqrt(val), nil
+			return math.Sqrt(val), nil // 负数产生 NaN，由下方统一转为 Error
 		},
 		"lg": func(args ...any) (any, error) {
-			if len(args) < 1 {
-				return 0.0, nil
-			}
-			val, ok := args[0].(float64)
+			val, ok := numArg(args)
 			if !ok {
-				return 0.0, nil
+				return nil, errors.New("Domain Error")
 			}
-			return math.Log10(val), nil
+			return math.Log10(val), nil // 非正数产生 ±Inf，统一转为 Error
 		},
 		"ln": func(args ...any) (any, error) {
-			if len(args) < 1 {
-				return 0.0, nil
-			}
-			val, ok := args[0].(float64)
+			val, ok := numArg(args)
 			if !ok {
-				return 0.0, nil
+				return nil, errors.New("Domain Error")
 			}
 			return math.Log(val), nil
 		},
@@ -281,31 +268,52 @@ func (s *CalcState) Calculate(equation string) string {
 			if len(args) < 2 {
 				return nil, errors.New("pow requires 2 arguments")
 			}
-			return math.Pow(args[0].(float64), args[1].(float64)), nil
+			a, ok1 := args[0].(float64)
+			b, ok2 := args[1].(float64)
+			if !ok1 || !ok2 {
+				return nil, errors.New("Domain Error")
+			}
+			return math.Pow(a, b), nil
 		},
 		"pow10": func(args ...any) (any, error) {
-			return math.Pow(10, args[0].(float64)), nil
+			val, ok := numArg(args)
+			if !ok {
+				return nil, errors.New("Domain Error")
+			}
+			return math.Pow(10, val), nil
 		},
 		"exp": func(args ...any) (any, error) {
-			return math.Exp(args[0].(float64)), nil
+			val, ok := numArg(args)
+			if !ok {
+				return nil, errors.New("Domain Error")
+			}
+			return math.Exp(val), nil
 		},
 		"sqr": func(args ...any) (any, error) {
-			val := args[0].(float64)
+			val, ok := numArg(args)
+			if !ok {
+				return nil, errors.New("Domain Error")
+			}
 			return val * val, nil
 		},
 		"fact": func(args ...any) (any, error) {
-			n := args[0].(float64)
-			if n < 0 {
-				return 0.0, nil
+			val, ok := numArg(args)
+			// 上限 170：超过则 float64 溢出为 +Inf；非整数阶乘无定义。
+			// 同时避免大参数导致主线程长时间循环（DoS）
+			if !ok || val < 0 || val != math.Trunc(val) || val > 170 {
+				return nil, errors.New("Domain Error")
 			}
 			res := 1.0
-			for i := 2.0; i <= n; i++ {
+			for i := 2.0; i <= val; i++ {
 				res *= i
 			}
 			return res, nil
 		},
 		"inv": func(args ...any) (any, error) {
-			val := args[0].(float64)
+			val, ok := numArg(args)
+			if !ok {
+				return nil, errors.New("Domain Error")
+			}
 			if val == 0 {
 				return nil, errors.New("Division by zero")
 			}
@@ -313,52 +321,157 @@ func (s *CalcState) Calculate(equation string) string {
 		},
 	}
 
-	// 执行解析计算
 	expression, err := govaluate.NewEvaluableExpressionWithFunctions(exprStr, functions)
 	if err != nil {
-		return ""
+		return "" // 解析失败：调用方（OnEqual）统一映射为 Error
 	}
 
 	res, err := expression.Evaluate(map[string]any{})
 	if err != nil {
 		return "Error"
 	}
-	// 检查结果是否有效
 	f, ok := res.(float64)
 	if !ok {
 		return "Error"
 	}
 	if math.IsInf(f, 0) || math.IsNaN(f) {
-		return "Error" // 这样 1/0 就会返回 Error 了
+		return "Error" // 例如 1/0 → +Inf，统一转为 Error
 	}
 	// 格式化输出，如果是整数则不带小数点
 	return fmt.Sprintf("%g", res)
 }
 
-// 安全替换常量（仅替换独立的 π、e，不在函数名、变量名中）
+// numArg 取出单个数值参数，参数缺失或类型不符时返回 false
+func numArg(args []any) (float64, bool) {
+	if len(args) < 1 {
+		return 0, false
+	}
+	v, ok := args[0].(float64)
+	return v, ok
+}
+
+// replaceConstant 安全替换常量：π 直接整串替换；e 仅替换单词边界的独立常量
 func replaceConstant(expr, symbol, value string) string {
 	if symbol == "π" {
 		return strings.ReplaceAll(expr, "π", value)
 	}
-	// \b 匹配单词边界
-	pattern := fmt.Sprintf(`\b%s\b`, regexp.QuoteMeta(symbol))
-	re := regexp.MustCompile(pattern)
-	return re.ReplaceAllString(expr, value)
+	return eWordRe.ReplaceAllString(expr, value)
 }
 
-// 替换幂运算符 ^ 为 pow(x,y)
+// isDigitOrDot / isASCIILetter 供幂运算扫描器使用（表达式预处理后仅含 ASCII 数字、括号、运算符与函数名）
+func isDigitOrDot(c byte) bool  { return (c >= '0' && c <= '9') || c == '.' }
+func isASCIILetter(c byte) bool { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+// replacePower 将 a^b 改写为 pow(a,b)。
+// 底数支持：数字串、平衡括号组（可含嵌套）、函数调用（如 sin(30)^2）；
+// 指数支持：带符号数字、括号组、函数调用。幂为右结合：2^3^2 = pow(2,pow(3,2))。
+// 底数不吸收前导负号，保持 -2^3 = -(2^3) 的数学约定。
+// 无法识别的模式原样保留，交由 govaluate 报错（上层统一显示 Error）。
 func replacePower(expr string) string {
-	// 用正则匹配形如 a^b 的表达式，替换为 pow(a,b)
-	// 只处理简单数字和括号表达式
-	pattern := `([0-9.]+|\([^)]+\))\^([0-9.]+|\([^)]+\))`
-	re := regexp.MustCompile(pattern)
-	return re.ReplaceAllStringFunc(expr, func(m string) string {
-		parts := strings.Split(m, "^")
-		if len(parts) == 2 {
-			return fmt.Sprintf("pow(%s,%s)", parts[0], parts[1])
+	i := strings.IndexByte(expr, '^')
+	if i < 0 {
+		return expr
+	}
+	baseStart, okBase := scanBackBase(expr, i)
+	if !okBase {
+		return expr
+	}
+	expStart := i + 1
+	_, okExp := scanForwardExp(expr, expStart)
+	if !okExp {
+		return expr
+	}
+	// 右结合：指数及其后的全部内容交由递归处理并整体作为指数，不再重复拼接尾部
+	// （govaluate 会把残留的 ^ 当作按位异或，产生错误结果）
+	return expr[:baseStart] + "pow(" + expr[baseStart:i] + "," + replacePower(expr[expStart:]) + ")"
+}
+
+// scanBackBase 从 caret 位置向左识别底数，返回其起始下标
+func scanBackBase(s string, caret int) (int, bool) {
+	j := caret - 1
+	if j < 0 {
+		return 0, false
+	}
+	switch {
+	case s[j] == ')':
+		// 平衡括号组：向左配对到对应的 '('
+		depth := 0
+		for k := j; k >= 0; k-- {
+			switch s[k] {
+			case ')':
+				depth++
+			case '(':
+				depth--
+				if depth == 0 {
+					start := k
+					// 函数名并入底数：sin(30)^2 → pow(sin(30),2)
+					for start > 0 && isASCIILetter(s[start-1]) {
+						start--
+					}
+					return start, true
+				}
+			}
 		}
-		return m
-	})
+		return 0, false
+	case isDigitOrDot(s[j]):
+		// 数字串（不含前导符号）
+		start := j
+		for start > 0 && isDigitOrDot(s[start-1]) {
+			start--
+		}
+		return start, true
+	}
+	return 0, false
+}
+
+// scanForwardExp 从 pos 位置向右识别指数（可带符号），返回其结束下标（不含）
+func scanForwardExp(s string, p int) (int, bool) {
+	if p >= len(s) {
+		return 0, false
+	}
+	q := p
+	if s[q] == '+' || s[q] == '-' {
+		q++
+	}
+	if q >= len(s) {
+		return 0, false
+	}
+	switch {
+	case s[q] == '(':
+		return scanBalancedGroup(s, q)
+	case isASCIILetter(s[q]):
+		// 函数调用作为指数：sin(3) 等
+		for q < len(s) && isASCIILetter(s[q]) {
+			q++
+		}
+		if q >= len(s) || s[q] != '(' {
+			return 0, false
+		}
+		return scanBalancedGroup(s, q)
+	case isDigitOrDot(s[q]):
+		for q < len(s) && isDigitOrDot(s[q]) {
+			q++
+		}
+		return q, true
+	}
+	return 0, false
+}
+
+// scanBalancedGroup 识别从 open 位置开始的平衡括号组，返回组结束下标（不含）
+func scanBalancedGroup(s string, open int) (int, bool) {
+	depth := 0
+	for k := open; k < len(s); k++ {
+		switch s[k] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				return k + 1, true
+			}
+		}
+	}
+	return 0, false
 }
 
 // 处理退格键
@@ -369,7 +482,7 @@ func (s *CalcState) OnBackspace() {
 		return
 	}
 
-	// 如果当前处于结果显示模式，退格键通常应该直接清空结果回到输入模式
+	// 结果模式下退格直接回到输入模式
 	isResult, _ := s.isResultMode.Get()
 	if isResult {
 		s.isResultMode.Set(false)
@@ -385,39 +498,38 @@ func (s *CalcState) OnBackspace() {
 	// 使用 rune 处理多字节字符
 	runes := []rune(current)
 
-	if len(runes) <= 1 { // 如果只有一个字符，退格后变成空
+	if len(runes) <= 1 { // 只剩一个字符，退格后清空
 		s.display.Set("")
 		s.result.Set("= 0")
-		isChangeRow = false // 重置换行状态
+		setIsChangeRow(false) // 重置换行状态
+		return
+	}
+
+	// 删掉最后一个字符
+	newEq := string(runes[:len(runes)-1])
+	// 自动清理残余函数名（如输入了 sin( 删掉 ( 后一并去掉 sin）
+	for _, fn := range []string{"sin", "cos", "tan", "lg", "ln", "sqrt", "fact"} {
+		if strings.HasSuffix(newEq, fn) {
+			newEq = strings.TrimSuffix(newEq, fn)
+			break
+		}
+	}
+
+	// 清理残余的换行符（"\n" 为单字节，按字节切片安全）
+	lastNewlineIdx := strings.LastIndexAny(newEq, "\n")
+	if lastNewlineIdx != -1 {
+		newEq = newEq[:lastNewlineIdx] + newEq[lastNewlineIdx+1:]
+	}
+
+	setIsChangeRow(false)
+	s.display.Set(newEq)
+
+	// 更新实时预览
+	res := s.Calculate(newEq)
+	if res != "" {
+		s.result.Set("= " + res)
 	} else {
-		// 删掉最后一个字符
-		newEq := string(runes[:len(runes)-1])
-		// 自动清理掉残余的函数名，如输入了 sin( 删掉 ( 后，把 sin 也删掉，保持算式整洁
-		for _, fn := range []string{"sin", "cos", "tan", "lg", "ln", "sqrt", "fact"} {
-			if strings.HasSuffix(newEq, fn) {
-				newEq = strings.TrimSuffix(newEq, fn)
-				break
-			}
-		}
-
-		// 清理掉最后一个换行符
-		lastNewlineIdx := strings.LastIndexAny(newEq, "\n")
-		if lastNewlineIdx != -1 {
-			newEq = newEq[:lastNewlineIdx] + newEq[lastNewlineIdx+1:]
-		}
-
-		stateMutex.Lock()
-		isChangeRow = false
-		stateMutex.Unlock()
-		s.display.Set(newEq)
-
-		// 更新实时预览
-		res := s.Calculate(newEq)
-		if res != "" {
-			s.result.Set("= " + res)
-		} else {
-			s.result.Set("0")
-		}
+		s.result.Set("0")
 	}
 }
 
@@ -468,7 +580,7 @@ func (s *CalcState) OnAdvancedTap(op string) {
 	s.display.Set(current + toAdd)
 
 	newEq, _ := s.display.Get()
-	// 如果是以 "(" 结尾（刚输入完函数名），通常不需要显示即时预览结果
+	// 刚输入完函数名（以 "(" 结尾）时不显示即时预览
 	if strings.HasSuffix(newEq, "(") {
 		return
 	}
@@ -483,15 +595,15 @@ func (s *CalcState) OnAdvancedTap(op string) {
 // 切换 DEG/RAD 的动作
 func (s *CalcState) OnDegToRad() {
 	isRad, _ := s.isRadian.Get()
-
 	s.isRadian.Set(!isRad)
 
-	// 切换后重新触发一次计算，更新预览结果
+	// 切换后重新计算一次，刷新预览
 	current, _ := s.display.Get()
-	if current == "" {
-		s.result.Set("0")
+	res := s.Calculate(current)
+	if res == "" {
+		res = "Error"
 	}
-	s.result.Set("= " + s.Calculate(current))
+	s.result.Set("= " + res)
 }
 
 // 切换 2nd 状态的动作
@@ -500,27 +612,34 @@ func (s *CalcState) OnToggle2nd() {
 	s.is2ndMode.Set(!val)
 }
 
-// 最后一个字符为运算符时，删除它
+// 最后一个字符为运算符（含多字节 × ÷）时删除它；按 rune 处理
 func checkLastOperator(equation string) string {
-	if len(equation) == 0 {
+	r := []rune(equation)
+	if len(r) == 0 {
 		return equation
 	}
-	operators := "+-×÷"
-	lastChar := equation[len(equation)-1:]
-	if strings.ContainsAny(lastChar, operators) {
-		equation = equation[:len(equation)-1]
+	if strings.ContainsAny(string(r[len(r)-1]), "+-×÷") {
+		return string(r[:len(r)-1])
 	}
 	return equation
 }
+
+// maxShareTotal：可平摊总分上限（对齐常见考试满分场景），超出则拒绝平摊
+const maxShareTotal = 600
 
 // 显示平摊分数的界面
 func (s *CalcState) displayScore() {
 	result, _ := s.result.Get()
 	scoreStr := strings.TrimPrefix(result, "= ")
-	scoreFloat, _ := strconv.ParseFloat(scoreStr, 64)
+	scoreFloat, err := strconv.ParseFloat(scoreStr, 64)
+	if err != nil {
+		s.result.Set("该结果无法平摊") // 给出明确反馈而非静默失败；返回按钮会恢复原结果
+		return
+	}
 	totalScore := int(scoreFloat)
 
-	if totalScore <= 0 || totalScore >= 600 {
+	if totalScore <= 0 || totalScore >= maxShareTotal {
+		s.result.Set("分数不在可平摊范围内")
 		return
 	}
 
@@ -569,7 +688,6 @@ func (s *CalcState) displayScore() {
 	title := widget.NewLabel("请输入平摊人数")
 	title.Alignment = fyne.TextAlignCenter
 
-	// 3. 按钮逻辑改造
 	btnCancel := widget.NewButton("返回", func() {
 		s.isInterceptingForScore = false
 		s.scoreOverlay.Hide()
@@ -577,7 +695,6 @@ func (s *CalcState) displayScore() {
 		s.result.Set(result)
 	})
 
-	// 变更为重置按钮
 	btnReset := widget.NewButton("重置", func() {
 		peopleInput.Set("") // 清空输入，触发监听器更新预览
 	})
@@ -625,7 +742,6 @@ func (s *CalcState) displayScore() {
 		} else if char == "⌫" {
 			if current != "" {
 				runes := []rune(current)
-				// 截取掉最后一个字符
 				newVal := string(runes[:len(runes)-1])
 				peopleInput.Set(newVal)
 			}

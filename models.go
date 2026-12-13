@@ -3,108 +3,154 @@ package main
 import (
 	"fmt"
 	"io"
+	"log"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/data/binding"
 	"fyne.io/fyne/v2/storage"
-	"fyne.io/fyne/v2/widget"
 )
 
-var isChangeRow bool = false       // 是否需要换行
-var stateMutex sync.Mutex          // 保护 isChangeRow 的并发访问
-var richInputFontSize float32 = 42 // 初始字体大小，后续会根据输入动态调整
-var labelFontSize float32 = 18     // 历史记录标签的字体大小，保持固定
+// 历史记录容量限制：超过上限时仅保留最后若干行，防止显示与落盘无限增长
+const (
+	historyMaxBytes  = 500 * 1024
+	historyKeepLines = 5000
+)
 
-// 全局变量：当前输入框宽度和字体大小
-var actualW float32 = 300 // 可在UI初始化时动态赋值
+var (
+	isChangeRow       bool             // 是否需要换行（经 setIsChangeRow/getIsChangeRow 访问，受 stateMutex 保护）
+	stateMutex        sync.Mutex       // 统一保护以下 UI 度量全局状态
+	richInputFontSize float32    = 42  // 初始字体大小，后续会根据输入动态调整
+	labelFontSize     float32    = 18  // 历史记录标签的字体大小
+	actualW           float32    = 300 // 当前输入框可用宽度，UI 初始化时动态赋值
+)
 
-// 字体大小自适应，step=2
-func updateFontSizeBasedOnWidth(text string, richInput *widget.RichText) (string, bool) {
-	var changeText string = text
-	if actualW <= 0 {
+// --- 全局 UI 度量的访问器：读写统一加锁，消除裸读裸写与半套锁 ---
+
+func setIsChangeRow(v bool) {
+	stateMutex.Lock()
+	isChangeRow = v
+	stateMutex.Unlock()
+}
+
+func getIsChangeRow() bool {
+	stateMutex.Lock()
+	defer stateMutex.Unlock()
+	return isChangeRow
+}
+
+func setRichInputFontSize(v float32) {
+	stateMutex.Lock()
+	richInputFontSize = v
+	stateMutex.Unlock()
+}
+
+func getRichInputFontSize() float32 {
+	stateMutex.Lock()
+	defer stateMutex.Unlock()
+	return richInputFontSize
+}
+
+func setLabelFontSize(v float32) {
+	stateMutex.Lock()
+	labelFontSize = v
+	stateMutex.Unlock()
+}
+
+func getLabelFontSize() float32 {
+	stateMutex.Lock()
+	defer stateMutex.Unlock()
+	return labelFontSize
+}
+
+func setActualW(v float32) {
+	stateMutex.Lock()
+	actualW = v
+	stateMutex.Unlock()
+}
+
+func getActualW() float32 {
+	stateMutex.Lock()
+	defer stateMutex.Unlock()
+	return actualW
+}
+
+// adaptiveFontSizes 字号自适应表（step=2），模型与 UI 共用，避免重复定义
+var adaptiveFontSizes = [...]float32{42, 40, 38, 36, 34, 32, 30, 28, 26, 24, 22, 20, 18}
+
+// 字体大小自适应：先按字号递减缩小，缩到最小仍超宽时按运算符换行
+func updateFontSizeBasedOnWidth(text string) (string, bool) {
+	changeText := text
+	w := getActualW()
+	if w <= 0 {
 		return changeText, false
 	}
-	if isChangeRow {
+
+	if getIsChangeRow() {
 		lastNewlineIdx := strings.LastIndex(changeText, "\n")
 		searchStart := 0
 		if lastNewlineIdx != -1 {
 			searchStart = lastNewlineIdx + 1
 		}
 		lastLine := changeText[searchStart:]
-		if measureWidth(lastLine, 18) > actualW {
+		if measureWidth(lastLine, 18) > w {
 			operators := "+-×÷*/="
 
-			// 初始搜索位置：当前行的末尾
+			// 从行尾向左找最后一个可换行的运算符位置（LastIndexAny 返回 rune 边界）
 			searchPos := len(lastLine)
 			foundIdx := -1
-
 			for {
-				// 在当前搜索范围 [0:searchPos] 内找最后一个运算符
 				idx := strings.LastIndexAny(lastLine[:searchPos], operators)
-
 				if idx == -1 {
-					break // 没找到任何运算符，跳出循环
+					break // 没有运算符可用
 				}
-
-				// 检查如果在此处换行，该行（从开头到该符号前）是否能放下
-				// 注意：这里检查的是从这一行起始到该符号位置的宽度
-				if measureWidth(lastLine[:idx], 18) <= actualW {
+				if measureWidth(lastLine[:idx], 18) <= w {
 					foundIdx = idx
-					break // 找到了最靠右且不超宽的符号，退出循环
+					break
 				}
-
-				// 如果该符号处依然超宽，继续向左搜索
 				searchPos = idx
 			}
 
 			if foundIdx != -1 {
-				// 找到合适的换行点
 				absoluteOpIdx := searchStart + foundIdx
 				changeText = changeText[:absoluteOpIdx] + "\n" + changeText[absoluteOpIdx:]
 				return changeText, true
-			} else {
-				// 【保底逻辑】如果整行都没有符合条件的符号（例如全是长数字）
-				// 为了防止显示溢出，只能在当前行最后一个字符强行换行
-				absoluteOpIdx := searchStart + len(lastLine) - 1
+			}
+
+			// 保底：整行无可用符号时在最后一个字符前强制换行。
+			// 按 rune 边界计算插入点，避免多字节字符（如 × ÷ π）被撕裂成非法 UTF-8
+			if runes := []rune(lastLine); len(runes) > 0 {
+				lastRuneBytes := utf8.RuneLen(runes[len(runes)-1])
+				absoluteOpIdx := searchStart + len(lastLine) - lastRuneBytes
 				changeText = changeText[:absoluteOpIdx] + "\n" + changeText[absoluteOpIdx:]
 				return changeText, true
 			}
+			return text, false
 		}
 		return text, false
 	}
 
-	fontSizes := []float32{42, 40, 38, 36, 34, 32, 30, 28, 26, 24, 22, 20, 18}
-	for _, size := range fontSizes {
-		if measureWidth(text, size) <= actualW {
-			richInputFontSize = size
+	for _, size := range adaptiveFontSizes {
+		if measureWidth(text, size) <= w {
+			setRichInputFontSize(size)
 			return text, false
 		}
 	}
-	richInputFontSize = 18 // 降到最低
-	stateMutex.Lock()
-	isChangeRow = true
-	stateMutex.Unlock()
-	// 此时递归进入 isChangeRow 分支执行符号换行
-	return updateFontSizeBasedOnWidth(text, richInput)
-}
-
-// 获取当前字体大小（step=2递减），text取自全局state
-func getRichInputFontSize() float32 {
-	return richInputFontSize
-}
-
-func getLabelFontSize() float32 {
-	return labelFontSize
+	setRichInputFontSize(18) // 降到最低
+	setIsChangeRow(true)
+	// 递归进入换行分支执行符号换行
+	return updateFontSizeBasedOnWidth(text)
 }
 
 // 测量文本在特定字号下的物理宽度
 func measureWidth(text string, fontSize float32) float32 {
 	style := fyne.TextStyle{Bold: true}
 	if fyne.CurrentApp() == nil || fyne.CurrentApp().Driver() == nil {
-		return float32(len(text)) * fontSize // fallback
+		// 无驱动环境（单测）下的近似值，仅供测试参考
+		return float32(len(text)) * fontSize
 	}
 	size, _ := fyne.CurrentApp().Driver().RenderedTextSize(text, fontSize, style, nil)
 	return size.Width
@@ -119,6 +165,8 @@ type CalcState struct {
 	allHistoryBuilder *strings.Builder // 用于保存所有历史记录的字符串，方便写入文件
 	saveFileName      string           // 本地文件名（如 "history.txt"）
 	lastRecordDate    string           // 记录上一次写入时的日期（如 "2026-03-31"）
+
+	historyMu sync.Mutex // 保护 allHistoryBuilder 与 lastRecordDate（生命周期回调可能与主线程并发）
 
 	isNewNumber bool // 是否正在输入一个新的数字（而不是继续在当前数字后面输入）
 
@@ -156,11 +204,32 @@ func NewCalcState(w fyne.Window) *CalcState {
 	return s
 }
 
+// snapshotHistory 在锁内取出一份历史快照，供 UI 读取，避免与生命周期回调的写入竞争
+func (s *CalcState) snapshotHistory() string {
+	s.historyMu.Lock()
+	defer s.historyMu.Unlock()
+	return s.allHistoryBuilder.String()
+}
+
+// appendHistoryLine 追加一行到界面历史绑定；超过容量上限时裁剪旧行（与落盘策略一致）
+func (s *CalcState) appendHistoryLine(line string) {
+	h, _ := s.history.Get()
+	updated := h + "\n" + line
+	if len(updated) > historyMaxBytes {
+		lines := strings.Split(updated, "\n")
+		if len(lines) > historyKeepLines {
+			updated = strings.Join(lines[len(lines)-historyKeepLines:], "\n")
+		}
+	}
+	s.history.Set(updated)
+}
+
 // 清除所有历史记录（包括内存和本地文件）
 func (s *CalcState) ClearAllHistoryLocal() error {
-	// 清除当前显示的当次历史
 	s.history.Set("")
+	s.historyMu.Lock()
 	s.allHistoryBuilder.Reset()
+	s.historyMu.Unlock()
 
 	rootURI := fyne.CurrentApp().Storage().RootURI()
 	if rootURI == nil {
@@ -169,93 +238,85 @@ func (s *CalcState) ClearAllHistoryLocal() error {
 
 	fileURI, err := storage.Child(rootURI, "history.txt")
 	if err != nil {
+		log.Printf("清除历史：无法定位 history.txt: %v", err)
 		return nil
 	}
 
-	// 删除本地文件
 	err = storage.Delete(fileURI)
 	if err != nil {
 		if strings.Contains(err.Error(), "not found") {
 			return nil
 		}
+		log.Printf("清除历史：删除文件失败: %v", err)
 		return err
 	}
 	return nil
 }
 
-// 记录历史：每次计算完成后调用，参数是算式和结果
+// 记录历史：每次计算完成后调用（主线程），参数是算式和结果
 func (s *CalcState) recordToHistory(expression string, result string) {
+	s.historyMu.Lock()
+	defer s.historyMu.Unlock()
+
 	now := time.Now().Format("2006-01-02")
 
-	// 核心逻辑：对比缓存的日期
 	// 只有当日期变了（或者是 APP 启动后的第一次记录），才插入标题
 	if s.lastRecordDate != now {
-		// 即使日期变了，我们也双重检查一下 Builder 内容（防止初始化时的边界问题）
 		dateHeader := "--- " + now + " ---"
-
-		// 只有当确实没包含这个标题时才写入
-		// 注意：这里只在日期切换的那一刻调用一次 String()，平时不调用
 		if !strings.Contains(s.allHistoryBuilder.String(), dateHeader) {
 			s.allHistoryBuilder.WriteString("\n" + dateHeader + "\n")
 		}
-
-		// 更新缓存的日期
 		s.lastRecordDate = now
 	}
 
-	// 假设每行格式为：算式 = 结果
 	entry := fmt.Sprintf("%s = %s\n", expression, result)
-
-	// 直接操作 string 字段
 	s.allHistoryBuilder.WriteString(entry)
 }
 
-// 保存历史到文件：在应用退到后台或者被系统停止时调用
+// 保存历史到文件：在应用退到后台或者被系统停止时调用。
+// 截断与取值在锁内完成，文件 IO 在锁外执行，避免长时间持锁阻塞主线程
 func (s *CalcState) saveHistoryToFile() {
-	if s.allHistoryBuilder == nil || s.allHistoryBuilder.Len() == 0 {
-		return // 如果没有内容，直接返回，避免覆写空文件
+	s.historyMu.Lock()
+	if s.allHistoryBuilder.Len() == 0 {
+		s.historyMu.Unlock()
+		return // 没有内容，避免覆写空文件
 	}
-
-	// 自动清理逻辑：防止内存中的 Builder 过大
-	// 500KB 约等于 512,000 字节
-	if s.allHistoryBuilder.Len() > 500*1024 {
-		content := s.allHistoryBuilder.String()
+	content := s.allHistoryBuilder.String()
+	if len(content) > historyMaxBytes {
 		lines := strings.Split(content, "\n")
-
-		if len(lines) > 5000 {
-			// 保留最后 5000 行
-			newContent := strings.Join(lines[len(lines)-5000:], "\n")
-
-			// strings.Builder 不支持直接删除，必须重置后重新写入
+		if len(lines) > historyKeepLines {
+			content = strings.Join(lines[len(lines)-historyKeepLines:], "\n")
 			s.allHistoryBuilder.Reset()
-			s.allHistoryBuilder.WriteString(newContent)
+			s.allHistoryBuilder.WriteString(content)
 		}
 	}
+	s.historyMu.Unlock()
 
-	// 【关键修改：使用 Fyne 的沙盒路径 API 读写文件】
-	// 获取 App 专属的安全沙盒根目录
 	rootURI := fyne.CurrentApp().Storage().RootURI()
 	if rootURI == nil {
-		return // 如果获取不到，直接返回
-	}
-
-	// 在根目录下构建/获取 history.txt 的完整路径对象
-	fileURI, err := storage.Child(rootURI, s.saveFileName)
-	if err != nil {
+		log.Printf("保存历史失败：无法获取存储根目录")
 		return
 	}
 
-	// 打开 Writer 写入文件 (会自动覆盖并保存)
+	fileURI, err := storage.Child(rootURI, s.saveFileName)
+	if err != nil {
+		log.Printf("保存历史失败：无法定位 %s: %v", s.saveFileName, err)
+		return
+	}
+
 	writer, err := storage.Writer(fileURI)
 	if err != nil {
+		log.Printf("保存历史失败：无法打开写入器: %v", err)
 		return
 	}
 	defer writer.Close()
 
-	_, _ = writer.Write([]byte(s.allHistoryBuilder.String()))
+	if _, err := writer.Write([]byte(content)); err != nil {
+		log.Printf("保存历史失败：写入 %s 出错: %v", s.saveFileName, err)
+	}
 }
 
-// 从文件加载历史：在应用启动时调用，返回文件内容的字节切片
+// 从文件加载历史：启动时同步调用（文件上限约 500KB，无感知耗时），返回内容字节
 func (s *CalcState) loadHistoryFromFile() []byte {
 	rootURI := fyne.CurrentApp().Storage().RootURI()
 	if rootURI == nil {
@@ -276,6 +337,7 @@ func (s *CalcState) loadHistoryFromFile() []byte {
 
 	data, err := io.ReadAll(reader)
 	if err != nil {
+		log.Printf("读取历史文件失败: %v", err)
 		return nil
 	}
 	return data

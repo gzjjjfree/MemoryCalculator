@@ -5,6 +5,7 @@
 *.exe
 *.bin
 MemoryCalculator
+bundletool.jar
 fyne-cross/
 
 # 脚本文件

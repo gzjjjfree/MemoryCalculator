@@ -33,7 +33,6 @@ Memory Calculator 是一款基于 Go 语言和 Fyne 框架开发的跨平台计�
 ├── calculator.go    # 计算逻辑与状态管理
 ├── models.go        # 数据结构定义
 ├── theme.go         # 自定义主题与字体配置
-├── assets/          # 图标及字体资源
 └── .github/         # 自动化流水线配置
 ```
 
@@ -41,7 +40,7 @@ Memory Calculator 是一款基于 Go 语言和 Fyne 框架开发的跨平台计�
 
 ### 开发环境配置
 
-1. 安装 Go 1.21 或更高版本。
+1. 安装 Go 1.24（与 go.mod 声明一致）。
 
 2. 安装 Fyne 依赖：
 
