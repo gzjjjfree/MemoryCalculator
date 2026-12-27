@@ -4,19 +4,20 @@ on:
   push:
     tags:
       - "v*" # 当推送 v1.0.0 等标签时触发
-  workflow_dispatch:
-    # 手动触发：可按平台分别指定分支/标签；留空则使用本次运行所选分支
+  workflow_dispatch: # 手动触发
     inputs:
-      android_ref:
-        description: 'Android 构建使用的分支或标签 (如 main / v1.2.0)'
-        required: false
-        type: string
-      macos_ref:
-        description: 'macOS 构建使用的分支或标签'
-        required: false
-        type: string
-      docker_ref:
-        description: 'Docker 构建使用的分支或标签'
+      target_os:
+        description: "Select OS to build"
+        required: true
+        default: "all"
+        type: choice
+        options:
+          - all
+          - android
+          - macos
+          - docker
+      version:
+        description: "App Version (e.g. 1.0.10, leave empty to auto-detect)"
         required: false
         type: string
 
@@ -25,8 +26,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Code
-        # 质量检查始终使用本次运行所选分支（github.ref）；
-        # 若各平台 ref 参数指向不同分支，此处检查的是所选分支的代码
+        # 质量检查始终使用本次运行所选分支（github.ref）
         uses: actions/checkout@v4
 
       - name: Set up Go
@@ -60,13 +60,12 @@ jobs:
 
   build-android:
     needs: quality # 先通过格式化/vet/测试检查，避免发布未验证的代码
+    # 标签触发时构建全部；手动触发时按 target_os 选择（all/android）
+    if: github.event_name != 'workflow_dispatch' || inputs.target_os == 'all' || inputs.target_os == 'android'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
-        with:
-          # 手动触发时可用 android_ref 指定分支/标签；留空或标签触发时用本次运行的 ref
-          ref: ${{ inputs.android_ref || github.ref }}
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -100,11 +99,17 @@ jobs:
           K_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
           K_ALIAS: "memory-calc-alias"
         run: |
-          # 版本号优先取手动指定的 android_ref（如 v1.2.0），未指定则沿用本次运行的 ref
-          BUILD_REF="${{ inputs.android_ref }}"
-          if [ -z "$BUILD_REF" ]; then BUILD_REF="${GITHUB_REF}"; fi
-          RAW_VERSION=${BUILD_REF#refs/tags/}
-          RAW_VERSION=${RAW_VERSION#refs/heads/}
+          # 版本号：优先取手动输入的 version 参数；留空则从触发 ref 自动解析
+          CLEAN_VERSION="${{ inputs.version }}"
+          if [ -z "$CLEAN_VERSION" ]; then
+            RAW_VERSION=${GITHUB_REF#refs/tags/}
+            # 如果 RAW_VERSION 看起来不像版本号（比如是 main 或 master），则设为 0.0.1
+            if [[ $RAW_VERSION =~ ^v?[0-9] ]]; then
+              CLEAN_VERSION=$(echo $RAW_VERSION | sed 's/^v//')
+            else
+              CLEAN_VERSION="0.0.1"
+            fi
+          fi
           # 2. 下载并安装 bundletool (解决报错核心)
           # 安全建议：生产环境应校验下载文件的 SHA256（从官方渠道获取期望值后
           # 用 sha256sum 比对），防止供应链投毒；此处因离线环境未内置校验值。
@@ -123,12 +128,6 @@ jobs:
           # 1. 还原 Keystore # 上传服务器前命令 base64 -w 0 upload-keystore.jks
           echo "$K_BASE64" | base64 -d > release.keystore
 
-          # 如果 RAW_VERSION 看起来不像版本号（比如是 main 或 master），则设为 0.0.1
-          if [[ $RAW_VERSION =~ ^v?[0-9] ]]; then
-            CLEAN_VERSION=$(echo $RAW_VERSION | sed 's/^v//')
-          else
-            CLEAN_VERSION="0.0.1"
-          fi
           # 4. 获取 Build ID (appBuild)
           # 使用 GitHub 的运行次数作为版本代码，确保它是递增的正整数
           BUILD_ID=${{ github.run_number }}
@@ -176,13 +175,12 @@ jobs:
 
   build-macos:
     needs: quality
+    # 标签触发时构建全部；手动触发时按 target_os 选择（all/macos）
+    if: github.event_name != 'workflow_dispatch' || inputs.target_os == 'all' || inputs.target_os == 'macos'
     runs-on: macos-latest
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
-        with:
-          # 手动触发时可用 macos_ref 指定分支/标签；留空或标签触发时用本次运行的 ref
-          ref: ${{ inputs.macos_ref || github.ref }}
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -208,14 +206,13 @@ jobs:
 
   build-docker:
     needs: quality
+    # 标签触发时构建全部；手动触发时按 target_os 选择（all/docker）
+    if: github.event_name != 'workflow_dispatch' || inputs.target_os == 'all' || inputs.target_os == 'docker'
     runs-on: ubuntu-latest
 
     steps:
       - name: 1. 检出代码
         uses: actions/checkout@v4
-        with:
-          # 手动触发时可用 docker_ref 指定分支/标签；留空或标签触发时用本次运行的 ref
-          ref: ${{ inputs.docker_ref || github.ref }}
 
       - name: 2. 初始化 Go 环境
         uses: actions/setup-go@v5
@@ -233,16 +230,16 @@ jobs:
           K_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
         run: |
           docker pull fyneio/fyne-cross-images:android
-          # 版本号优先取手动指定的 docker_ref（如 v1.2.0），未指定则沿用本次运行的 ref
-          BUILD_REF="${{ inputs.docker_ref }}"
-          if [ -z "$BUILD_REF" ]; then BUILD_REF="${GITHUB_REF}"; fi
-          RAW_VERSION=${BUILD_REF#refs/tags/}
-          RAW_VERSION=${RAW_VERSION#refs/heads/}
-          # 如果 RAW_VERSION 看起来不像版本号（比如是 main 或 master），则设为 0.0.1
-          if [[ $RAW_VERSION =~ ^v?[0-9] ]]; then
-            CLEAN_VERSION=$(echo $RAW_VERSION | sed 's/^v//')
-          else
-            CLEAN_VERSION="0.0.1"
+          # 版本号：优先取手动输入的 version 参数；留空则从触发 ref 自动解析
+          CLEAN_VERSION="${{ inputs.version }}"
+          if [ -z "$CLEAN_VERSION" ]; then
+            RAW_VERSION=${GITHUB_REF#refs/tags/}
+            # 如果 RAW_VERSION 看起来不像版本号（比如是 main 或 master），则设为 0.0.1
+            if [[ $RAW_VERSION =~ ^v?[0-9] ]]; then
+              CLEAN_VERSION=$(echo $RAW_VERSION | sed 's/^v//')
+            else
+              CLEAN_VERSION="0.0.1"
+            fi
           fi
           echo "$K_BASE64" | base64 -d > release.keystore
 
