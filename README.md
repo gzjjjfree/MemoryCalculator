@@ -58,6 +58,8 @@ go run .
 
 > **构建约定**：本项目的构建只以 [.github/workflows/release.yml](.github/workflows/release.yml) 为准——
 > 推送 `v*` 标签即触发 Android（fyne release + bundletool）、macOS、Docker（fyne-cross）三条流水线。
+> 该工作流同时启用了 `workflow_dispatch`：可在 GitHub 的 Actions 页面选择任意分支手动触发构建（"Run workflow"）；
+> 手动触发时 `GITHUB_REF` 不是标签，版本号自动回退为 `0.0.1`。
 > 仓库内的 build.sh、docker_build.sh 等脚本仅为本地调试辅助，不作为构建依据。
 
 ```bash
