@@ -1,3 +1,5 @@
 #!/bin/bash
-#!
-java -jar /home/dmin/vscode/MemoryCalculator/bundletool.jar "$@"
+# 调用同目录下的 bundletool.jar。
+# 修复：旧实现硬编码了绝对路径 /home/dmin/...，换机器或 CI 环境即失效。
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+exec java -jar "$DIR/bundletool.jar" "$@"

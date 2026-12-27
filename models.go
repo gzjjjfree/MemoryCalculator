@@ -78,6 +78,29 @@ func getActualW() float32 {
 	return actualW
 }
 
+// capHistoryText 按行数与字节双上限裁剪历史文本：
+// 先保留最后 historyKeepLines 行；若仍超出 historyMaxBytes（例如单行超长），
+// 继续从头部丢弃整行，确保内存与落盘占用都有硬上限。
+// 旧实现只按行数裁剪，行数少但字节多时会突破上限。
+func capHistoryText(text string) string {
+	lines := strings.Split(text, "\n")
+	if len(lines) > historyKeepLines {
+		lines = lines[len(lines)-historyKeepLines:]
+	}
+	// 增量统计总字节（含换行符），避免循环内反复 Join 造成 O(n²)
+	total := len(lines) - 1 // 换行符数量
+	for _, l := range lines {
+		total += len(l)
+	}
+	start := 0
+	for total > historyMaxBytes && len(lines)-start > 1 {
+		// 从头部丢弃一行：去掉该行内容及其相邻的一个换行符
+		total -= len(lines[start]) + 1
+		start++
+	}
+	return strings.Join(lines[start:], "\n")
+}
+
 // adaptiveFontSizes 字号自适应表（step=2），模型与 UI 共用，避免重复定义
 var adaptiveFontSizes = [...]float32{42, 40, 38, 36, 34, 32, 30, 28, 26, 24, 22, 20, 18}
 
@@ -133,11 +156,22 @@ func updateFontSizeBasedOnWidth(text string) (string, bool) {
 		return text, false
 	}
 
-	for _, size := range adaptiveFontSizes {
-		if measureWidth(text, size) <= w {
-			setRichInputFontSize(size)
-			return text, false
+	// 二分查找：adaptiveFontSizes 降序，找满足宽度的最大字号。
+	// RenderedTextSize 涉及文本整形，开销较大；二分把测量次数从最多 13 次降到约 4 次
+	lo, hi := 0, len(adaptiveFontSizes)-1
+	best := -1
+	for lo <= hi {
+		mid := (lo + hi) / 2
+		if measureWidth(text, adaptiveFontSizes[mid]) <= w {
+			best = mid
+			hi = mid - 1 // 继续尝试更大的字号
+		} else {
+			lo = mid + 1
 		}
+	}
+	if best >= 0 {
+		setRichInputFontSize(adaptiveFontSizes[best])
+		return text, false
 	}
 	setRichInputFontSize(18) // 降到最低
 	setIsChangeRow(true)
@@ -149,8 +183,8 @@ func updateFontSizeBasedOnWidth(text string) (string, bool) {
 func measureWidth(text string, fontSize float32) float32 {
 	style := fyne.TextStyle{Bold: true}
 	if fyne.CurrentApp() == nil || fyne.CurrentApp().Driver() == nil {
-		// 无驱动环境（单测）下的近似值，仅供测试参考
-		return float32(len(text)) * fontSize
+		// 无驱动环境（单测）下的近似值，仅供测试参考；按 rune 计数避免多字节字符高估
+		return float32(utf8.RuneCountInString(text)) * fontSize
 	}
 	size, _ := fyne.CurrentApp().Driver().RenderedTextSize(text, fontSize, style, nil)
 	return size.Width
@@ -214,12 +248,12 @@ func (s *CalcState) snapshotHistory() string {
 // appendHistoryLine 追加一行到界面历史绑定；超过容量上限时裁剪旧行（与落盘策略一致）
 func (s *CalcState) appendHistoryLine(line string) {
 	h, _ := s.history.Get()
-	updated := h + "\n" + line
+	updated := line
+	if h != "" {
+		updated = h + "\n" + line // 旧实现无条件前置 "\n"，首条记录会带一个空行
+	}
 	if len(updated) > historyMaxBytes {
-		lines := strings.Split(updated, "\n")
-		if len(lines) > historyKeepLines {
-			updated = strings.Join(lines[len(lines)-historyKeepLines:], "\n")
-		}
+		updated = capHistoryText(updated)
 	}
 	s.history.Set(updated)
 }
@@ -229,6 +263,8 @@ func (s *CalcState) ClearAllHistoryLocal() error {
 	s.history.Set("")
 	s.historyMu.Lock()
 	s.allHistoryBuilder.Reset()
+	// 重置日期标记：否则清空后当天的新记录会因 lastRecordDate 相同而缺失日期标题
+	s.lastRecordDate = ""
 	s.historyMu.Unlock()
 
 	rootURI := fyne.CurrentApp().Storage().RootURI()
@@ -271,6 +307,14 @@ func (s *CalcState) recordToHistory(expression string, result string) {
 
 	entry := fmt.Sprintf("%s = %s\n", expression, result)
 	s.allHistoryBuilder.WriteString(entry)
+
+	// builder 内存上限：旧实现只在落盘时裁剪，长时间前台使用会无限增长。
+	// 仅在超限时重建，避免每次记录都付出裁剪开销
+	if s.allHistoryBuilder.Len() > historyMaxBytes {
+		content := capHistoryText(s.allHistoryBuilder.String())
+		s.allHistoryBuilder.Reset()
+		s.allHistoryBuilder.WriteString(content)
+	}
 }
 
 // 保存历史到文件：在应用退到后台或者被系统停止时调用。
@@ -283,12 +327,9 @@ func (s *CalcState) saveHistoryToFile() {
 	}
 	content := s.allHistoryBuilder.String()
 	if len(content) > historyMaxBytes {
-		lines := strings.Split(content, "\n")
-		if len(lines) > historyKeepLines {
-			content = strings.Join(lines[len(lines)-historyKeepLines:], "\n")
-			s.allHistoryBuilder.Reset()
-			s.allHistoryBuilder.WriteString(content)
-		}
+		content = capHistoryText(content)
+		s.allHistoryBuilder.Reset()
+		s.allHistoryBuilder.WriteString(content)
 	}
 	s.historyMu.Unlock()
 

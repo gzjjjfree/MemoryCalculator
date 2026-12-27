@@ -21,6 +21,24 @@ import (
 // eWordRe 预编译：匹配独立常量 e（\b 防止误伤 exp、函数名等），避免每次计算重复编译
 var eWordRe = regexp.MustCompile(`\be\b`)
 
+// maxExprLen 算式最大长度：govaluate 每次按键都会重新解析整个算式（O(n)/次），
+// 无上限时长表达式会造成解析耗时累积与深层括号递归风险（DoS），故限制输入长度。
+const maxExprLen = 200
+
+// trailingNumRe 匹配算式末尾的数字（含小数），供 x! 阶乘键定位作用对象
+var trailingNumRe = regexp.MustCompile(`([0-9]+(?:\.[0-9]+)?)$`)
+
+// completeParens 自动补全未闭合的括号，防止 govaluate 解析报错。
+// OnEqual 与 computeExpression 共用，避免两处重复维护补全逻辑。
+func completeParens(expr string) string {
+	leftCount := strings.Count(expr, "(")
+	rightCount := strings.Count(expr, ")")
+	if leftCount > rightCount {
+		expr += strings.Repeat(")", leftCount-rightCount)
+	}
+	return expr
+}
+
 // 处理按键输入的核心函数
 func (s *CalcState) OnTap(char string) {
 	// 如果处于拦截模式，将按键传给临时函数，不执行计算逻辑
@@ -42,7 +60,7 @@ func (s *CalcState) OnTap(char string) {
 
 	// 防止第一个字符就是运算符 (除了减号表示负数)
 	if current == "" && s.isNewNumber {
-		if strings.ContainsAny(char, "+×÷)") {
+		if strings.ContainsAny(char, "+×÷)^%") {
 			return
 		}
 	}
@@ -58,6 +76,10 @@ func (s *CalcState) OnTap(char string) {
 				current = trimmed
 			}
 		}
+		// 输入长度上限：超长算式忽略后续按键，避免解析耗时累积
+		if len(current)+len(char) > maxExprLen {
+			return
+		}
 		s.isResultMode.Set(false)
 		s.display.Set(current + char)
 		s.isNewNumber = false
@@ -66,9 +88,13 @@ func (s *CalcState) OnTap(char string) {
 		// 处理重复点击运算符：末位已是运算符时替换它。
 		// 按 rune 判断，× ÷ 等多字节字符同样生效（旧实现按字节截取会失效）
 		rCur := []rune(current)
-		if len(rCur) > 0 && strings.ContainsAny(char, "+-×÷") &&
-			strings.ContainsAny(string(rCur[len(rCur)-1]), "+-×÷") {
+		if len(rCur) > 0 && strings.ContainsAny(char, "+-×÷^") &&
+			strings.ContainsAny(string(rCur[len(rCur)-1]), "+-×÷^") {
 			s.display.Set(string(rCur[:len(rCur)-1]) + char)
+			return
+		}
+		// 输入长度上限
+		if len(current)+len(char) > maxExprLen {
 			return
 		}
 		s.display.Set(current + char)
@@ -91,10 +117,11 @@ func (s *CalcState) OnClear() {
 	}
 
 	current, _ := s.display.Get()
-	finalRes := s.Calculate(current)
+	completed := completeParens(current)
+	finalRes := s.Calculate(completed)
 	// 只有当有实际输入且结果有效时才存入历史，避免空行与无效条目
 	if !s.isNewNumber && current != "0" && current != "" && finalRes != "" && finalRes != "Error" {
-		cleaned := checkLastOperator(current)
+		cleaned := checkLastOperator(completed)
 
 		newHistory, _ := updateFontSizeBasedOnWidth(cleaned + " = " + finalRes) // 更新字体大小和换行状态
 		s.appendHistoryLine(newHistory)
@@ -118,24 +145,28 @@ func (s *CalcState) OnEqual() {
 		return
 	}
 
-	current, _ := s.display.Get()
-
-	// 自动补全未闭合的括号 (防止 govaluate 报错)
-	leftCount := strings.Count(current, "(")
-	rightCount := strings.Count(current, ")")
-	if leftCount > rightCount {
-		current += strings.Repeat(")", leftCount-rightCount)
+	// 结果模式下重复按 = 直接返回：算式未变化，避免重复写入历史记录
+	isResultMode, _ := s.isResultMode.Get()
+	if isResultMode {
+		return
 	}
 
-	finalRes := s.Calculate(current)
+	current, _ := s.display.Get()
+	// 重置可能残留的换行状态（例如上次计算出错时未清理），防止影响本次历史排版
+	setIsChangeRow(false)
+
+	// 自动补全未闭合的括号 (防止 govaluate 报错)
+	completed := completeParens(current)
+
+	finalRes := s.Calculate(completed)
 	if finalRes == "" {
 		finalRes = "Error" // 解析失败与求值失败统一为 Error，界面不再残留过期结果
 	}
 	s.result.Set("= " + finalRes)
 
-	// 计算有效且有实际内容时才写入历史并进入结果模式
-	if finalRes != "Error" && strings.TrimSpace(current) != "" {
-		cleaned := checkLastOperator(current)
+	// 计算有效、有实际内容且非单纯 "0" 时才写入历史并进入结果模式
+	if finalRes != "Error" && strings.TrimSpace(current) != "" && current != "0" {
+		cleaned := checkLastOperator(completed)
 
 		newHistory, _ := updateFontSizeBasedOnWidth(cleaned + " = " + finalRes) // 更新字体大小和换行状态
 		s.appendHistoryLine(newHistory)
@@ -158,6 +189,10 @@ func computeExpression(equation string, isRad bool) string {
 	if equation == "" || equation == "0" {
 		return "0"
 	}
+	// 防御性长度上限（UI 层已限制输入，此处兜底外部调用）
+	if len(equation) > maxExprLen {
+		return "Error"
+	}
 
 	equation = checkLastOperator(equation)
 
@@ -167,16 +202,14 @@ func computeExpression(equation string, isRad bool) string {
 	exprStr = strings.ReplaceAll(exprStr, "÷", "/")
 	exprStr = strings.ReplaceAll(exprStr, "%", "*0.01")   // 修复百分号
 	exprStr = strings.ReplaceAll(exprStr, "1/x(", "inv(") // 修复倒数函数
-	exprStr = replaceConstant(exprStr, "π", fmt.Sprintf("%f", math.Pi))
-	exprStr = replaceConstant(exprStr, "e", fmt.Sprintf("%f", math.E))
+	// 常量用全精度替换：%f 默认只保留 6 位小数，会引入 ~1e-7 的误差；
+	// 'f', -1 输出最短可精确往返的十进制表示
+	exprStr = replaceConstant(exprStr, "π", strconv.FormatFloat(math.Pi, 'f', -1, 64))
+	exprStr = replaceConstant(exprStr, "e", strconv.FormatFloat(math.E, 'f', -1, 64))
 	exprStr = replacePower(exprStr)
 
 	// 自动补全未闭合的括号 (防止 govaluate 报错)
-	leftCount := strings.Count(exprStr, "(")
-	rightCount := strings.Count(exprStr, ")")
-	if leftCount > rightCount {
-		exprStr += strings.Repeat(")", leftCount-rightCount)
-	}
+	exprStr = completeParens(exprStr)
 
 	// 高级函数映射：统一做参数个数与类型检查，非法输入返回错误而非静默 0
 	functions := map[string]govaluate.ExpressionFunction{
@@ -507,8 +540,10 @@ func (s *CalcState) OnBackspace() {
 
 	// 删掉最后一个字符
 	newEq := string(runes[:len(runes)-1])
-	// 自动清理残余函数名（如输入了 sin( 删掉 ( 后一并去掉 sin）
-	for _, fn := range []string{"sin", "cos", "tan", "lg", "ln", "sqrt", "fact"} {
+	// 自动清理残余函数名（如输入了 sin( 删掉 ( 后一并去掉 sin）。
+	// 必须覆盖全部函数且按最长优先匹配：旧列表缺失 asin/acos/atan/exp 等，
+	// 且 "asin" 会被 "sin" 后缀误截断成 "a"
+	for _, fn := range []string{"asin", "acos", "atan", "sqrt", "fact", "pow10", "pow", "exp", "sqr", "inv", "sin", "cos", "tan", "lg", "ln"} {
 		if strings.HasSuffix(newEq, fn) {
 			newEq = strings.TrimSuffix(newEq, fn)
 			break
@@ -545,15 +580,47 @@ func (s *CalcState) OnGoBigGrid() {
 
 // 处理高级函数按钮的输入
 func (s *CalcState) OnAdvancedTap(op string) {
-	s.isNewNumber = false
-	s.isResultMode.Set(false)
+	// 平摊拦截模式下，高级键同样交给拦截回调处理（回调只响应数字/C/⌫，其余忽略）
+	if s.isInterceptingForScore && s.onScoreInput != nil {
+		s.onScoreInput(op)
+		return
+	}
+
 	is2nd, _ := s.is2ndMode.Get()
+	isResult, _ := s.isResultMode.Get()
 	current, _ := s.display.Get()
+
+	// x! 为后缀运算：作用于算式末尾的数字（结果模式下作用于结果值）。
+	// 旧实现把字面量 "x!" 追加进算式，govaluate 无法解析，按钮永远报错。
+	if op == "x!" {
+		base := current
+		if isResult {
+			r, _ := s.result.Get()
+			base = strings.TrimPrefix(r, "= ")
+		}
+		m := trailingNumRe.FindStringSubmatch(base)
+		if m == nil {
+			return // 末尾没有数字，忽略本次按键
+		}
+		newEq := strings.TrimSuffix(base, m[0]) + "fact(" + m[0] + ")"
+		if len(newEq) > maxExprLen {
+			return
+		}
+		s.isNewNumber = false
+		s.isResultMode.Set(false)
+		s.display.Set(newEq)
+		res := s.Calculate(newEq)
+		if res != "" {
+			s.result.Set("= " + res)
+		}
+		return
+	}
 
 	// 注意：这里的 key 必须和你按钮初始化的 text 一致
 	opMapping := map[string]string{
 		"sin": "sin(", "cos": "cos(", "tan": "tan(",
 		"lg": "lg(", "ln": "ln(", "√x": "sqrt(",
+		"1/x": "inv(", // 修复：旧实现插入字面量 "1/x"，仅 "1/x(" 会被替换，按钮单独使用必然报错
 	}
 
 	// 如果是 2nd 模式，映射到对应的反函数或二次幂
@@ -566,8 +633,10 @@ func (s *CalcState) OnAdvancedTap(op string) {
 	if is2nd {
 		if val, ok := secondMapping[op]; ok {
 			toAdd = val
+		} else if val, ok := opMapping[op]; ok {
+			toAdd = val // 2nd 无反函数时退回普通映射（如 1/x、π、e）
 		} else {
-			toAdd = op // 如果没有映射，按原样处理
+			toAdd = op
 		}
 	} else {
 		if val, ok := opMapping[op]; ok {
@@ -577,6 +646,16 @@ func (s *CalcState) OnAdvancedTap(op string) {
 		}
 	}
 
+	// 结果模式下按函数键视为开始新算式，而不是追加到旧算式之后
+	if isResult {
+		current = ""
+	}
+	if len(current)+len(toAdd) > maxExprLen {
+		return
+	}
+
+	s.isNewNumber = false
+	s.isResultMode.Set(false)
 	s.display.Set(current + toAdd)
 
 	newEq, _ := s.display.Get()
@@ -612,19 +691,19 @@ func (s *CalcState) OnToggle2nd() {
 	s.is2ndMode.Set(!val)
 }
 
-// 最后一个字符为运算符（含多字节 × ÷）时删除它；按 rune 处理
+// 最后一个字符为运算符（含多字节 × ÷ 与幂符号 ^）时删除它；按 rune 处理
 func checkLastOperator(equation string) string {
 	r := []rune(equation)
 	if len(r) == 0 {
 		return equation
 	}
-	if strings.ContainsAny(string(r[len(r)-1]), "+-×÷") {
+	if strings.ContainsAny(string(r[len(r)-1]), "+-×÷^") {
 		return string(r[:len(r)-1])
 	}
 	return equation
 }
 
-// maxShareTotal：可平摊总分上限（对齐常见考试满分场景），超出则拒绝平摊
+// maxShareTotal：可平摊总分上限（含 600，对齐常见考试满分场景），超出则拒绝平摊
 const maxShareTotal = 600
 
 // 显示平摊分数的界面
@@ -636,11 +715,25 @@ func (s *CalcState) displayScore() {
 		s.result.Set("该结果无法平摊") // 给出明确反馈而非静默失败；返回按钮会恢复原结果
 		return
 	}
-	totalScore := int(scoreFloat)
-
-	if totalScore <= 0 || totalScore >= maxShareTotal {
+	// 先用浮点比较做范围防护：超大结果（如 1e300）转 int 属实现相关行为，可能得到负数
+	if scoreFloat < 0 || scoreFloat > maxShareTotal {
 		s.result.Set("分数不在可平摊范围内")
 		return
+	}
+	totalScore := int(scoreFloat)
+
+	if totalScore <= 0 {
+		s.result.Set("分数不在可平摊范围内")
+		return
+	}
+
+	// closeOverlay 统一收口浮层关闭逻辑：解除拦截、恢复原结果与结果模式
+	closeOverlay := func() {
+		s.isInterceptingForScore = false
+		s.onScoreInput = nil // 清空回调，避免闭包长期持有 binding 引用
+		s.scoreOverlay.Hide()
+		s.result.Set(result)
+		s.isResultMode.Set(true)
 	}
 
 	peopleInput := binding.NewString()
@@ -688,12 +781,7 @@ func (s *CalcState) displayScore() {
 	title := widget.NewLabel("请输入平摊人数")
 	title.Alignment = fyne.TextAlignCenter
 
-	btnCancel := widget.NewButton("返回", func() {
-		s.isInterceptingForScore = false
-		s.scoreOverlay.Hide()
-		// 返回时恢复原始结果显示
-		s.result.Set(result)
-	})
+	btnCancel := widget.NewButton("返回", closeOverlay)
 
 	btnReset := widget.NewButton("重置", func() {
 		peopleInput.Set("") // 清空输入，触发监听器更新预览
@@ -735,10 +823,7 @@ func (s *CalcState) displayScore() {
 				peopleInput.Set(current + char)
 			}
 		} else if char == "C" {
-			s.isInterceptingForScore = false
-			s.scoreOverlay.Hide()
-			s.result.Set(result)
-			s.isResultMode.Set(false)
+			closeOverlay()
 		} else if char == "⌫" {
 			if current != "" {
 				runes := []rune(current)

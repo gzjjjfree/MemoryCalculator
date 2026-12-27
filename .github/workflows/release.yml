@@ -32,6 +32,7 @@ jobs:
           go test ./...
 
   build-android:
+    needs: quality # 先通过格式化/vet/测试检查，避免发布未验证的代码
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Code
@@ -61,7 +62,8 @@ jobs:
         run: |
           RAW_VERSION=${GITHUB_REF#refs/tags/}
           # 2. 下载并安装 bundletool (解决报错核心)
-          # 2. 手动下载 bundletool (Google 官方)
+          # 安全建议：生产环境应校验下载文件的 SHA256（从官方渠道获取期望值后
+          # 用 sha256sum 比对），防止供应链投毒；此处因离线环境未内置校验值。
           BT_VERSION="1.17.0"
           curl -L -o bundletool.jar https://github.com/google/bundletool/releases/download/${BT_VERSION}/bundletool-all-${BT_VERSION}.jar
 
@@ -129,6 +131,7 @@ jobs:
             *.aab
 
   build-macos:
+    needs: quality
     runs-on: macos-latest
     steps:
       - name: Checkout Code
@@ -157,6 +160,7 @@ jobs:
           path: "*.zip"
 
   build-docker:
+    needs: quality
     runs-on: ubuntu-latest
 
     steps:
@@ -170,8 +174,8 @@ jobs:
           cache: true
 
       - name: 3. 安装 fyne-cross 工具
-        # 对应你本地的 go install ...
-        run: go install github.com/fyne-io/fyne-cross@latest
+        # 固定版本保证构建可复现；升级时同步修改此处与本地开发环境
+        run: go install github.com/fyne-io/fyne-cross@v1.7.0
 
       - name: 4. 准备签名文件 (Keystore)
         # 将你的 Secret 还原为本地文件，以便 Docker 能够读取
@@ -206,7 +210,8 @@ jobs:
             --key-name "$K_ALIAS" \
             --name MemoryCalculator \
             --app-version "$CLEAN_VERSION" \
-            --app-build ${{ github.run_number }}
+            --app-build ${{ github.run_number }} \
+            --ldflags "-X main.appVersion=$CLEAN_VERSION"
 
       - name: 6. 检查构建产物 (对照本地 fyne-cross/dist 目录)
         run: |

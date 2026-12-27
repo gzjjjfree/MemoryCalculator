@@ -8,8 +8,11 @@ MemoryCalculator
 bundletool.jar
 fyne-cross/
 
-# 脚本文件
-*.sh
+# 签名密钥与凭据（严禁入库；构建时通过环境变量或 CI secrets 提供）
+*.jks
+*.keystore
+upload-keystore.jks
+release.keystore
 
 # 操作系统/开发工具临时文件
 .DS_Store

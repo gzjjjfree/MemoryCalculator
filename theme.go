@@ -67,6 +67,8 @@ func (m myTheme) Size(name fyne.ThemeSizeName) float32 {
 		return getRichInputFontSize()
 	case LabelFont:
 		return getLabelFontSize()
+	case HistoryFont:
+		return 18 // 历史列表固定字号，不受结果标签动态字号影响
 	default:
 		return theme.DefaultTheme().Size(name)
 	}
@@ -84,4 +86,5 @@ var (
 	SmallFont     fyne.ThemeSizeName = "SmallFontSize"     //"SmallFontSize" 18
 	RichInputFont fyne.ThemeSizeName = "RichInputFontSize" //func getRichInputFontSize()
 	LabelFont     fyne.ThemeSizeName = "LabelFontSize"     // "LabelFontSize" 14
+	HistoryFont   fyne.ThemeSizeName = "HistoryFontSize"   // 历史列表固定 18
 )

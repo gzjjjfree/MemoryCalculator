@@ -56,6 +56,10 @@ go run .
 
 ### 编译 Android 版本 (ARM64)
 
+> **构建约定**：本项目的构建只以 [.github/workflows/release.yml](.github/workflows/release.yml) 为准——
+> 推送 `v*` 标签即触发 Android（fyne release + bundletool）、macOS、Docker（fyne-cross）三条流水线。
+> 仓库内的 build.sh、docker_build.sh 等脚本仅为本地调试辅助，不作为构建依据。
+
 ```bash
 fyne-cross android --arch arm64 --app-id com.gzjjj.memorycalculator --release --icon Icon.png
 // fyne package -os android/arm64 -id com.gzjjj.memorycalculator --release --icon Icon.png
